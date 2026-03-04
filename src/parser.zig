@@ -69,6 +69,8 @@ pub const Parser = struct {
     private_marker: u8 = 0,
     osc_buf: [MAX_OSC]u8 = undefined,
     osc_len: u16 = 0,
+    // ESC pending inside OSC/DCS string (for ESC \ ST terminator)
+    esc_pending: bool = false,
 
     // UTF-8 decoding state
     utf8_buf: [4]u8 = undefined,
@@ -79,6 +81,32 @@ pub const Parser = struct {
         // Handle UTF-8 multi-byte sequences in ground state
         if (self.utf8_remaining > 0) {
             return self.feedUtf8(byte);
+        }
+
+        // Handle ESC pending inside string states (OSC/DCS)
+        if (self.esc_pending) {
+            self.esc_pending = false;
+            if (byte == '\\') {
+                // ST — dispatch or end string
+                if (self.state == .osc_string) {
+                    self.state = .ground;
+                    return .{ .osc_dispatch = .{
+                        .data = &self.osc_buf,
+                        .len = self.osc_len,
+                    } };
+                }
+                self.state = .ground;
+                return null;
+            }
+            // Not ST — the ESC starts a new escape sequence, abandon current string
+            self.transitionEscape();
+            return self.stateEscape(byte);
+        }
+
+        // In OSC/DCS string states, intercept ESC before anywhere transition
+        if ((self.state == .osc_string or self.state == .dcs_passthrough) and byte == 0x1B) {
+            self.esc_pending = true;
+            return null;
         }
 
         // Anywhere transitions: these override current state

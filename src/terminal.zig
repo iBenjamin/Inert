@@ -15,6 +15,8 @@ pub const Cursor = struct {
     saved_row: u16 = 0,
 };
 
+pub const Charset = enum { ascii, drawing };
+
 pub const Terminal = struct {
     grid: Grid,
     alt_grid: ?Grid = null,
@@ -29,6 +31,13 @@ pub const Terminal = struct {
     allocator: std.mem.Allocator,
     // Callback for writing to PTY (e.g., for DSR responses)
     write_fn: ?*const fn (data: []const u8) void = null,
+    // VT100 charset state
+    charset_g0: Charset = .ascii,
+    charset_g1: Charset = .ascii,
+    active_charset: enum { g0, g1 } = .g0,
+    // Window title (OSC 0/1/2)
+    title_buf: [256]u8 = undefined,
+    title_len: u16 = 0,
 
     const PenState = struct {
         fg: Color = .{},
@@ -43,6 +52,8 @@ pub const Terminal = struct {
         bracketed_paste: bool = false,
         mouse_tracking: bool = false,
         mouse_sgr: bool = false,
+        cursor_keys_app: bool = false, // DECCKM
+        keypad_app: bool = false, // DECKPAM/DECKPNM
     };
 
     const DirtyTracker = struct {
@@ -120,6 +131,13 @@ pub const Terminal = struct {
         }
     }
 
+    fn activeCharset(self: *Terminal) Charset {
+        return switch (self.active_charset) {
+            .g0 => self.charset_g0,
+            .g1 => self.charset_g1,
+        };
+    }
+
     fn cols(self: *Terminal) u16 {
         return self.grid.cols;
     }
@@ -132,7 +150,50 @@ pub const Terminal = struct {
         return if (self.scroll_bottom == 0) self.rows() - 1 else self.scroll_bottom;
     }
 
-    fn printChar(self: *Terminal, cp: u21) void {
+    /// VT100 DEC Special Graphics character set mapping (0x60-0x7E → Unicode)
+    const drawing_map = blk: {
+        var m = [_]u21{0} ** 128;
+        m['j'] = 0x2518; // ┘
+        m['k'] = 0x2510; // ┐
+        m['l'] = 0x250C; // ┌
+        m['m'] = 0x2514; // └
+        m['n'] = 0x253C; // ┼
+        m['q'] = 0x2500; // ─
+        m['t'] = 0x251C; // ├
+        m['u'] = 0x2524; // ┤
+        m['v'] = 0x2534; // ┴
+        m['w'] = 0x252C; // ┬
+        m['x'] = 0x2502; // │
+        m['a'] = 0x2592; // ▒
+        m['f'] = 0x00B0; // °
+        m['g'] = 0x00B1; // ±
+        m['o'] = 0x23BA; // ⎺
+        m['p'] = 0x23BB; // ⎻
+        m['r'] = 0x23BC; // ⎼
+        m['s'] = 0x23BD; // ⎽
+        m['`'] = 0x25C6; // ◆
+        m['~'] = 0x00B7; // ·
+        m[','] = 0x2190; // ←
+        m['+'] = 0x2192; // →
+        m['.'] = 0x2193; // ↓
+        m['-'] = 0x2191; // ↑
+        m['h'] = 0x2592; // ▒
+        m['i'] = 0x2603; // ☃
+        m['0'] = 0x2588; // █
+        m['y'] = 0x2264; // ≤
+        m['z'] = 0x2265; // ≥
+        m['{'] = 0x03C0; // π
+        m['|'] = 0x2260; // ≠
+        m['}'] = 0x00A3; // £
+        break :blk m;
+    };
+
+    fn printChar(self: *Terminal, cp_raw: u21) void {
+        // Apply charset mapping
+        const cp = if (self.activeCharset() == .drawing and cp_raw >= 0x60 and cp_raw <= 0x7E)
+            (if (drawing_map[cp_raw] != 0) drawing_map[cp_raw] else cp_raw)
+        else
+            cp_raw;
         const wide = isWide(cp);
         const width: u16 = if (wide) 2 else 1;
 
@@ -185,7 +246,8 @@ pub const Terminal = struct {
             0x0D => { // CR — carriage return
                 self.cursor.col = 0;
             },
-            0x0E, 0x0F => {}, // SO/SI — charset switching, ignore
+            0x0E => self.active_charset = .g1, // SO — switch to G1
+            0x0F => self.active_charset = .g0, // SI — switch to G0
             else => {},
         }
     }
@@ -312,6 +374,7 @@ pub const Terminal = struct {
         const set = csi.final == 'h';
 
         switch (mode) {
+            1 => self.modes.cursor_keys_app = set, // DECCKM
             7 => self.modes.auto_wrap = set,
             25 => {
                 self.modes.cursor_visible = set;
@@ -332,6 +395,21 @@ pub const Terminal = struct {
     }
 
     fn executeEsc(self: *Terminal, esc: @import("parser.zig").EscAction) void {
+        // Handle charset designation: ESC ( X / ESC ) X
+        if (esc.intermediates_len == 1) {
+            switch (esc.intermediates[0]) {
+                '(' => { // G0 charset
+                    self.charset_g0 = if (esc.final == '0') .drawing else .ascii;
+                    return;
+                },
+                ')' => { // G1 charset
+                    self.charset_g1 = if (esc.final == '0') .drawing else .ascii;
+                    return;
+                },
+                else => {},
+            }
+        }
+
         switch (esc.final) {
             '7' => { // DECSC — save cursor
                 self.cursor.saved_col = self.cursor.col;
@@ -356,6 +434,8 @@ pub const Terminal = struct {
                     self.cursor.row -= 1;
                 }
             },
+            '=' => self.modes.keypad_app = true, // DECKPAM
+            '>' => self.modes.keypad_app = false, // DECKPNM
             'c' => { // RIS — full reset
                 self.reset();
             },
@@ -363,7 +443,7 @@ pub const Terminal = struct {
         }
     }
 
-    fn executeOsc(_: *Terminal, osc: @import("parser.zig").OscAction) void {
+    fn executeOsc(self: *Terminal, osc: @import("parser.zig").OscAction) void {
         const data = osc.data[0..osc.len];
         // Find the ';' separator
         var sep: usize = 0;
@@ -371,31 +451,41 @@ pub const Terminal = struct {
         if (sep >= data.len) return;
         const cmd_str = data[0..sep];
         const cmd = std.fmt.parseInt(u16, cmd_str, 10) catch return;
-        _ = cmd;
-        // OSC 0/1/2: set title — we don't handle titles
-        // OSC 52: clipboard — Phase 3
+
+        switch (cmd) {
+            0, 1, 2 => {
+                // Set window title
+                const title = data[sep + 1 ..];
+                const len = @min(title.len, self.title_buf.len);
+                @memcpy(self.title_buf[0..len], title[0..len]);
+                self.title_len = @intCast(len);
+            },
+            else => {},
+        }
+    }
+
+    /// Construct an empty cell with current pen background.
+    fn eraseCell(self: *Terminal) Cell {
+        return .{ .bg = self.pen.bg };
     }
 
     fn eraseDisplay(self: *Terminal, mode: u16) void {
+        const blank = self.eraseCell();
         switch (mode) {
             0 => { // Erase below (including cursor)
-                // Clear from cursor to end of line
                 self.eraseLine(0);
-                // Clear all lines below
                 var r = self.cursor.row + 1;
                 while (r < self.rows()) : (r += 1) {
-                    self.grid.clearRow(r);
+                    @memset(self.grid.getRow(r), blank);
                     self.dirty.markLine(r);
                 }
             },
             1 => { // Erase above (including cursor)
-                // Clear all lines above
                 var r: u16 = 0;
                 while (r < self.cursor.row) : (r += 1) {
-                    self.grid.clearRow(r);
+                    @memset(self.grid.getRow(r), blank);
                     self.dirty.markLine(r);
                 }
-                // Clear from start of line to cursor
                 self.eraseLine(1);
             },
             2, 3 => { // Erase all (3 = erase all + scrollback, we have no scrollback)
@@ -408,16 +498,17 @@ pub const Terminal = struct {
 
     fn eraseLine(self: *Terminal, mode: u16) void {
         const row = self.grid.getRow(self.cursor.row);
+        const blank = self.eraseCell();
         switch (mode) {
             0 => { // Erase to right (including cursor)
-                @memset(row[self.cursor.col..], Cell{});
+                @memset(row[self.cursor.col..], blank);
             },
             1 => { // Erase to left (including cursor)
                 const end = @min(@as(usize, self.cursor.col) + 1, row.len);
-                @memset(row[0..end], Cell{});
+                @memset(row[0..end], blank);
             },
             2 => { // Erase entire line
-                @memset(row, Cell{});
+                @memset(row, blank);
             },
             else => {},
         }
@@ -426,18 +517,24 @@ pub const Terminal = struct {
 
     fn insertLines(self: *Terminal, count: u16) void {
         const bot = self.scrollBottom();
+        const blank = self.eraseCell();
         var n = count;
         while (n > 0) : (n -= 1) {
             self.grid.scrollDownRegion(self.cursor.row, bot);
+            // scrollDownRegion clears the top row of the region; fill with pen bg
+            @memset(self.grid.getRow(self.cursor.row), blank);
         }
         self.dirty.markAll();
     }
 
     fn deleteLines(self: *Terminal, count: u16) void {
         const bot = self.scrollBottom();
+        const blank = self.eraseCell();
         var n = count;
         while (n > 0) : (n -= 1) {
             self.grid.scrollUpRegion(self.cursor.row, bot);
+            // scrollUpRegion clears the bottom row; fill with pen bg
+            @memset(self.grid.getRow(bot), blank);
         }
         self.dirty.markAll();
     }
@@ -446,12 +543,11 @@ pub const Terminal = struct {
         const row = self.grid.getRow(self.cursor.row);
         const col = self.cursor.col;
         const n = @min(count, self.cols() - col);
-        // Shift left
         const src_start = col + n;
         if (src_start < self.cols()) {
             std.mem.copyForwards(Cell, row[col..self.cols() - n], row[src_start..self.cols()]);
         }
-        @memset(row[self.cols() - n..], Cell{});
+        @memset(row[self.cols() - n..], self.eraseCell());
         self.dirty.markLine(self.cursor.row);
     }
 
@@ -459,19 +555,18 @@ pub const Terminal = struct {
         const row = self.grid.getRow(self.cursor.row);
         const col = self.cursor.col;
         const n = @min(count, self.cols() - col);
-        // Shift right
         const dst_end = self.cols();
         if (col + n < dst_end) {
             std.mem.copyBackwards(Cell, row[col + n..dst_end], row[col..dst_end - n]);
         }
-        @memset(row[col..col + n], Cell{});
+        @memset(row[col..col + n], self.eraseCell());
         self.dirty.markLine(self.cursor.row);
     }
 
     fn eraseChars(self: *Terminal, count: u16) void {
         const row = self.grid.getRow(self.cursor.row);
         const end = @min(@as(usize, self.cursor.col) + count, self.cols());
-        @memset(row[self.cursor.col..end], Cell{});
+        @memset(row[self.cursor.col..end], self.eraseCell());
         self.dirty.markLine(self.cursor.row);
     }
 
@@ -589,6 +684,10 @@ pub const Terminal = struct {
         self.modes = .{};
         self.scroll_top = 0;
         self.scroll_bottom = self.rows() - 1;
+        self.charset_g0 = .ascii;
+        self.charset_g1 = .ascii;
+        self.active_charset = .g0;
+        self.title_len = 0;
         self.grid.clear();
         self.dirty.markAll();
     }
