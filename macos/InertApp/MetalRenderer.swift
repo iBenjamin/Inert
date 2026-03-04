@@ -5,6 +5,7 @@ import QuartzCore
 // MARK: - GPU Data Types
 
 // Text instance: 16 bytes. Sent per visible glyph only.
+// Byte 15 flags: bit0=wide, bit1=underline, bit2=strikethrough
 struct GlyphInstance {
     var gridX: UInt16       // 0: grid column
     var gridY: UInt16       // 2: grid row
@@ -15,7 +16,7 @@ struct GlyphInstance {
     var fgR: UInt8          // 12
     var fgG: UInt8          // 13
     var fgB: UInt8          // 14
-    var widthMul: UInt8     // 15: 1 or 2 (wide char)
+    var flags: UInt8        // 15: bit0=wide, bit1=underline, bit2=strikethrough
 }
 
 // Uniforms: 80 bytes (16-byte aligned for float4x4)
@@ -43,13 +44,20 @@ final class GlyphAtlas {
     let glyphH: Int
 
     private let ctFont: CTFont
-    private let primaryFont: NSFont
+    let primaryFont: NSFont
+    let boldFont: NSFont
+    let italicFont: NSFont
+    let boldItalicFont: NSFont
     private var fallbackCache: [UInt32: NSFont] = [:]
     private let scale: CGFloat
 
     init(device: MTLDevice, font: NSFont, cellWidth: CGFloat, cellHeight: CGFloat, scale: CGFloat) {
         self.primaryFont = font
         self.ctFont = font as CTFont
+        self.boldFont = NSFont.monospacedSystemFont(ofSize: font.pointSize, weight: .bold)
+        let fm = NSFontManager.shared
+        self.italicFont = fm.convert(font, toHaveTrait: .italicFontMask)
+        self.boldItalicFont = fm.convert(self.boldFont, toHaveTrait: .italicFontMask)
         self.scale = scale
         self.atlasWidth = 1024
         self.atlasHeight = 1024
@@ -149,6 +157,16 @@ final class GlyphAtlas {
 
         nextX += pixW
         return (uv.0, uv.1, pixW)
+    }
+
+    /// Get styled font variant for bold/italic.
+    func styledFont(bold: Bool, italic: Bool) -> NSFont {
+        switch (bold, italic) {
+        case (true, true): return boldItalicFont
+        case (true, false): return boldFont
+        case (false, true): return italicFont
+        case (false, false): return primaryFont
+        }
     }
 
     func fontForCharacter(_ scalar: Unicode.Scalar) -> NSFont {
@@ -459,14 +477,42 @@ final class MetalRenderer {
                 let cellIdx = ringRow * gridCols + col
                 let cell = rawPtr[cellIdx]
                 let idx = row * gridCols + col
+                let attrs = cell.attrs
 
-                // BG color
+                // Decode attrs: bit0=bold, bit1=italic, bit2=underline,
+                // bit3=strikethrough, bit4=inverse, bit5=dim
+                let isBold   = (attrs & 0x01) != 0
+                let isItalic = (attrs & 0x02) != 0
+                let isUl     = (attrs & 0x04) != 0
+                let isStrike = (attrs & 0x08) != 0
+                let isInv    = (attrs & 0x10) != 0
+                let isDim    = (attrs & 0x20) != 0
+
+                // Resolve colors
                 var bgR: UInt8 = 0x1e, bgG: UInt8 = 0x1e, bgB: UInt8 = 0x2e
                 if cell.bgKind == 1 {
                     let i = Int(cell.bgR)
                     if i < Self.colorPalette.count { (bgR, bgG, bgB) = Self.colorPalette[i] }
                 } else if cell.bgKind == 2 {
                     bgR = cell.bgR; bgG = cell.bgG; bgB = cell.bgB
+                }
+
+                var fgR: UInt8 = 0xcc, fgG: UInt8 = 0xcc, fgB: UInt8 = 0xcc
+                if cell.fgKind == 1 {
+                    let i = Int(cell.fgR)
+                    if i < Self.colorPalette.count { (fgR, fgG, fgB) = Self.colorPalette[i] }
+                } else if cell.fgKind == 2 {
+                    fgR = cell.fgR; fgG = cell.fgG; fgB = cell.fgB
+                }
+
+                // Inverse: swap fg/bg
+                if isInv {
+                    swap(&fgR, &bgR); swap(&fgG, &bgG); swap(&fgB, &bgB)
+                }
+
+                // Dim: halve fg
+                if isDim {
+                    fgR /= 2; fgG /= 2; fgB /= 2
                 }
 
                 // Cursor: override bg
@@ -479,18 +525,24 @@ final class MetalRenderer {
                 // Text glyph
                 let cp = cell.codepoint
                 if cp > 0x20 && cell.wideSpacer == 0 {
-                    var fgR: UInt8 = 0xcc, fgG: UInt8 = 0xcc, fgB: UInt8 = 0xcc
-                    if cell.fgKind == 1 {
-                        let i = Int(cell.fgR)
-                        if i < Self.colorPalette.count { (fgR, fgG, fgB) = Self.colorPalette[i] }
-                    } else if cell.fgKind == 2 {
-                        fgR = cell.fgR; fgG = cell.fgG; fgB = cell.fgB
-                    }
-
                     if let scalar = Unicode.Scalar(cp) {
-                        let drawFont = atlas.fontForCharacter(scalar)
+                        // Choose font variant for bold/italic
+                        let baseFont = atlas.fontForCharacter(scalar)
+                        let drawFont: NSFont
+                        if isBold || isItalic {
+                            let styled = atlas.styledFont(bold: isBold, italic: isItalic)
+                            // For non-ASCII, use fallback font directly (styled fonts only apply to primary)
+                            drawFont = (scalar.value < 0x80 || baseFont === atlas.primaryFont) ? styled : baseFont
+                        } else {
+                            drawFont = baseFont
+                        }
+
                         let isWide = cell.wide != 0
-                        let wm: UInt8 = isWide ? 2 : 1
+                        // Build flags byte: bit0=wide, bit1=underline, bit2=strikethrough
+                        var flagsByte: UInt8 = isWide ? 1 : 0
+                        if isUl     { flagsByte |= 2 }
+                        if isStrike { flagsByte |= 4 }
+
                         let atlasX: UInt16, atlasY: UInt16, pixW: Int
                         if let cached = atlas.lookup(cp, font: drawFont as CTFont, wide: isWide) {
                             (atlasX, atlasY, pixW) = cached
@@ -502,7 +554,7 @@ final class MetalRenderer {
                             gridX: UInt16(col), gridY: UInt16(row),
                             atlasX: atlasX, atlasY: atlasY,
                             glyphW: UInt16(pixW), glyphH: UInt16(atlas.glyphH),
-                            fgR: fgR, fgG: fgG, fgB: fgB, widthMul: wm
+                            fgR: fgR, fgG: fgG, fgB: fgB, flags: flagsByte
                         )
                         glyphCount += 1
                     }
@@ -651,6 +703,8 @@ final class MetalRenderer {
         float4 position [[position]];
         float2 texCoord;
         float3 color;
+        float2 cellLocal;  // position within the cell (0..1)
+        uint flags;        // bit0=wide, bit1=underline, bit2=strikethrough
     };
 
     vertex TextVOut text_vertex(
@@ -670,6 +724,7 @@ final class MetalRenderer {
         uchar fgR     = *(p + 12);
         uchar fgG     = *(p + 13);
         uchar fgB     = *(p + 14);
+        uchar flags   = *(p + 15);
 
         // Quad corner: TL(0,0) TR(1,0) BL(0,1) BR(1,1) — top-left origin
         float2 corner;
@@ -677,7 +732,7 @@ final class MetalRenderer {
         corner.y = float(vid == 2 || vid == 3);
 
         // All in device pixels. Quad = cell size * width multiplier.
-        float wm = float(*(p + 15));
+        float wm = (flags & 1) ? 2.0 : 1.0;
         float2 cellPos = float2(float(gridX) * u.cellW, float(gridY) * u.cellH);
         float2 quadSize = float2(u.cellW * wm, u.cellH);
         float2 worldPos = cellPos + corner * quadSize;
@@ -689,6 +744,8 @@ final class MetalRenderer {
         out.texCoord = float2(float(atlasX), float(atlasY)) + corner * float2(float(gW), float(gH));
 
         out.color = float3(float(fgR) / 255.0, float(fgG) / 255.0, float(fgB) / 255.0);
+        out.cellLocal = corner;
+        out.flags = uint(flags);
         return out;
     }
 
@@ -698,6 +755,16 @@ final class MetalRenderer {
     ) {
         constexpr sampler s(coord::pixel, filter::linear, address::clamp_to_edge);
         float a = atlas.sample(s, in.texCoord).r;
+
+        // Underline: 1px line at ~90% from top of cell
+        if ((in.flags & 2) != 0 && in.cellLocal.y > 0.88 && in.cellLocal.y < 0.94) {
+            a = max(a, 1.0);
+        }
+        // Strikethrough: 1px line at ~45% from top
+        if ((in.flags & 4) != 0 && in.cellLocal.y > 0.44 && in.cellLocal.y < 0.50) {
+            a = max(a, 1.0);
+        }
+
         return float4(in.color, a);
     }
     """
