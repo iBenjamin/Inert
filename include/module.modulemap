@@ -1,0 +1,4 @@
+module InertCore {
+    header "inert.h"
+    export *
+}
