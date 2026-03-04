@@ -43,6 +43,14 @@ uint16_t inert_terminal_get_scroll_top(InertTerminal* handle);
 bool inert_terminal_is_dirty(InertTerminal* handle);
 void inert_terminal_clear_dirty(InertTerminal* handle);
 
+// Mode queries
+bool inert_terminal_get_bracketed_paste(InertTerminal* handle);
+bool inert_terminal_get_cursor_key_mode(InertTerminal* handle);
+
+// Window title (valid between lock/unlock)
+const uint8_t* inert_terminal_get_title(InertTerminal* handle);
+uint16_t inert_terminal_get_title_len(InertTerminal* handle);
+
 #ifdef __cplusplus
 }
 #endif

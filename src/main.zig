@@ -126,6 +126,31 @@ export fn inert_terminal_clear_dirty(handle: ?*InertTerminal) void {
     h.terminal.dirty.clearAll();
 }
 
+/// Query bracketed paste mode
+export fn inert_terminal_get_bracketed_paste(handle: ?*InertTerminal) bool {
+    const h = handle orelse return false;
+    return h.terminal.modes.bracketed_paste;
+}
+
+/// Query cursor key application mode (DECCKM)
+export fn inert_terminal_get_cursor_key_mode(handle: ?*InertTerminal) bool {
+    const h = handle orelse return false;
+    return h.terminal.modes.cursor_keys_app;
+}
+
+/// Get window title pointer (valid between lock/unlock)
+export fn inert_terminal_get_title(handle: ?*InertTerminal) ?[*]const u8 {
+    const h = handle orelse return null;
+    if (h.terminal.title_len == 0) return null;
+    return &h.terminal.title_buf;
+}
+
+/// Get window title length
+export fn inert_terminal_get_title_len(handle: ?*InertTerminal) u16 {
+    const h = handle orelse return 0;
+    return h.terminal.title_len;
+}
+
 /// Mouse input for SGR mouse mode
 export fn inert_terminal_mouse_input(handle: ?*InertTerminal, button: u8, col: u16, row: u16, pressed: bool) void {
     const h = handle orelse return;
