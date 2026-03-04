@@ -116,6 +116,19 @@ class TerminalView: NSView {
         )
         renderer.render(terminal: terminal, layer: metalLayer, viewportSize: viewportSize)
 
+        // Update window title from terminal
+        inert_terminal_lock(terminal)
+        let titleLen = Int(inert_terminal_get_title_len(terminal))
+        if titleLen > 0, let titlePtr = inert_terminal_get_title(terminal) {
+            let title = String(bytes: UnsafeBufferPointer(start: titlePtr, count: titleLen), encoding: .utf8)
+            inert_terminal_unlock(terminal)
+            if let title = title, window?.title != title {
+                window?.title = title
+            }
+        } else {
+            inert_terminal_unlock(terminal)
+        }
+
         // Update FPS counter
         let now = CFAbsoluteTimeGetCurrent()
         frameCount += 1
@@ -134,40 +147,64 @@ class TerminalView: NSView {
 
     override var acceptsFirstResponder: Bool { true }
 
+    // IME marked text state
+    private var markedTextStr: String = ""
+    private var markedRange_: NSRange = NSRange(location: NSNotFound, length: 0)
+
     @objc func paste(_ sender: Any?) {
         guard let terminal = terminal else { return }
         guard let str = NSPasteboard.general.string(forType: .string) else { return }
-        let data = Data(str.utf8)
-        data.withUnsafeBytes { ptr in
+
+        let bracketed = inert_terminal_get_bracketed_paste(terminal)
+        var payload = Data()
+        if bracketed { payload.append(contentsOf: [0x1b] + "[200~".utf8) }
+        payload.append(Data(str.utf8))
+        if bracketed { payload.append(contentsOf: [0x1b] + "[201~".utf8) }
+
+        payload.withUnsafeBytes { ptr in
             guard let base = ptr.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
             inert_terminal_key_input(terminal, base, ptr.count)
         }
     }
 
     override func keyDown(with event: NSEvent) {
+        // When IME is composing (marked text), let it handle the event first.
+        // Enter commits composed text, Escape cancels, arrows navigate candidates.
+        if hasMarkedText() {
+            if inputContext?.handleEvent(event) ?? false { return }
+        }
+
+        // Special keys (arrows, F-keys, Ctrl combos, Cmd+editing) bypass IME
+        if let seq = KeyHandler.sequenceForEvent(event, terminal: terminal) {
+            sendToPty(seq)
+            return
+        }
+
+        // Unhandled Cmd combos → system menu (Cmd+V, Cmd+Q, etc.)
         if event.modifierFlags.contains(.command) {
             super.keyDown(with: event)
             return
         }
 
-        guard let terminal = terminal else { return }
-
-        let data: Data
-        if let seq = KeyHandler.sequenceForEvent(event) {
-            data = seq
-        } else if let chars = event.characters, !chars.isEmpty {
-            data = Data(chars.utf8)
-        } else {
-            return
+        // Route through IME system — calls insertText for committed text,
+        // setMarkedText for composing text. Falls back to raw characters.
+        let handled = inputContext?.handleEvent(event) ?? false
+        if !handled {
+            if let chars = event.characters, !chars.isEmpty {
+                sendToPty(Data(chars.utf8))
+            }
         }
+    }
 
+    override func flagsChanged(with event: NSEvent) {}
+
+    private func sendToPty(_ data: Data) {
+        guard let terminal = terminal else { return }
         data.withUnsafeBytes { ptr in
             guard let base = ptr.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
             inert_terminal_key_input(terminal, base, ptr.count)
         }
     }
-
-    override func flagsChanged(with event: NSEvent) {}
 
     // MARK: - Mouse events
 
@@ -233,6 +270,77 @@ class TerminalView: NSView {
             width: bounds.width * scale,
             height: bounds.height * scale
         )
+    }
+}
+
+// MARK: - NSTextInputClient (IME support)
+
+extension TerminalView: NSTextInputClient {
+
+    func insertText(_ string: Any, replacementRange: NSRange) {
+        // IME committed text — send to PTY
+        let str: String
+        if let s = string as? String { str = s }
+        else if let s = string as? NSAttributedString { str = s.string }
+        else { return }
+
+        markedTextStr = ""
+        markedRange_ = NSRange(location: NSNotFound, length: 0)
+
+        sendToPty(Data(str.utf8))
+    }
+
+    func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        // IME composing text (e.g. pinyin underlined text)
+        if let s = string as? String { markedTextStr = s }
+        else if let s = string as? NSAttributedString { markedTextStr = s.string }
+        else { markedTextStr = "" }
+
+        if markedTextStr.isEmpty {
+            markedRange_ = NSRange(location: NSNotFound, length: 0)
+        } else {
+            markedRange_ = NSRange(location: 0, length: markedTextStr.utf16.count)
+        }
+    }
+
+    func unmarkText() {
+        markedTextStr = ""
+        markedRange_ = NSRange(location: NSNotFound, length: 0)
+    }
+
+    func selectedRange() -> NSRange {
+        return NSRange(location: NSNotFound, length: 0)
+    }
+
+    func markedRange() -> NSRange {
+        return markedRange_
+    }
+
+    func hasMarkedText() -> Bool {
+        return !markedTextStr.isEmpty
+    }
+
+    func attributedSubstring(forProposedRange range: NSRange, actualRange: NSRangePointer?) -> NSAttributedString? {
+        return nil
+    }
+
+    func validAttributesForMarkedText() -> [NSAttributedString.Key] {
+        return []
+    }
+
+    func firstRect(forCharacterRange range: NSRange, actualRange: NSRangePointer?) -> NSRect {
+        // Position IME candidate window near cursor
+        guard let terminal = terminal else { return .zero }
+        let cursorCol = CGFloat(inert_terminal_get_cursor_col(terminal))
+        let cursorRow = CGFloat(inert_terminal_get_cursor_row(terminal))
+        let x = cursorCol * cellWidth
+        let y = bounds.height - (cursorRow + 1) * cellHeight
+        let localRect = NSRect(x: x, y: y, width: cellWidth, height: cellHeight)
+        return window?.convertToScreen(convert(localRect, to: nil)) ?? localRect
+    }
+
+    func characterIndex(for point: NSPoint) -> Int {
+        return NSNotFound
     }
 }
 
