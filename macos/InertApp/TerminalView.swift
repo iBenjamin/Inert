@@ -107,8 +107,13 @@ class TerminalView: NSView {
 
     private func renderFrame() {
         guard let terminal = terminal,
-              let renderer = renderer,
-              inert_terminal_is_dirty(terminal) else { return }
+              let renderer = renderer else { return }
+
+        inert_terminal_lock(terminal)
+        let dirty = inert_terminal_is_dirty(terminal)
+        inert_terminal_unlock(terminal)
+
+        guard dirty else { return }
 
         let viewportSize = CGSize(
             width: bounds.width * metalLayer.contentsScale,
