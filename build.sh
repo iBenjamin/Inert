@@ -1,6 +1,11 @@
 #!/bin/bash
 set -euo pipefail
 
+# 前置检查
+command -v zig >/dev/null 2>&1 || { echo "Error: zig not found. Install: https://ziglang.org/download/"; exit 1; }
+command -v swiftc >/dev/null 2>&1 || { echo "Error: swiftc not found. Install Xcode or Xcode Command Line Tools."; exit 1; }
+[[ "$(uname)" == "Darwin" ]] || { echo "Error: macOS required (uses Cocoa, Metal)."; exit 1; }
+
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 BUILD_DIR="$ROOT/build"
 APP_BUNDLE="$BUILD_DIR/Inert.app"
