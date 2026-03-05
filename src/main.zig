@@ -164,6 +164,12 @@ export fn inert_terminal_mouse_input(handle: ?*InertTerminal, button: u8, col: u
     h.pty.write(response) catch return;
 }
 
+/// Set clipboard callback for OSC 52 support
+export fn inert_terminal_set_clipboard_fn(handle: ?*InertTerminal, cb: ?*const fn (data: [*]const u8, len: usize) void) void {
+    const h = handle orelse return;
+    h.terminal.clipboard_fn = cb;
+}
+
 fn ioThreadFn(handle: *InertTerminal) void {
     var buf: [4096]u8 = undefined;
     while (handle.running.load(.acquire)) {

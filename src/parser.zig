@@ -4,7 +4,7 @@ const std = @import("std");
 /// Pure function: feed(byte) → ?Action. No side effects, no allocations.
 
 pub const MAX_PARAMS = 16;
-pub const MAX_OSC = 256;
+pub const MAX_OSC = 8192;
 
 pub const Action = union(enum) {
     /// Print a visible character

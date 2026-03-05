@@ -35,6 +35,8 @@ pub const Terminal = struct {
     charset_g0: Charset = .ascii,
     charset_g1: Charset = .ascii,
     active_charset: enum { g0, g1 } = .g0,
+    // Clipboard callback (OSC 52) — data is base64, decoded by caller
+    clipboard_fn: ?*const fn (data: [*]const u8, len: usize) void = null,
     // Window title (OSC 0/1/2)
     title_buf: [256]u8 = undefined,
     title_len: u16 = 0,
@@ -459,6 +461,19 @@ pub const Terminal = struct {
                 const len = @min(title.len, self.title_buf.len);
                 @memcpy(self.title_buf[0..len], title[0..len]);
                 self.title_len = @intCast(len);
+            },
+            52 => {
+                // OSC 52: clipboard set — format "52;<selection>;<base64-data>"
+                const payload = data[sep + 1 ..];
+                var sep2: usize = 0;
+                while (sep2 < payload.len and payload[sep2] != ';') : (sep2 += 1) {}
+                if (sep2 >= payload.len) return;
+                const b64 = payload[sep2 + 1 ..];
+                if (b64.len == 0) return;
+                if (b64[0] == '?') return; // query — not supported
+                if (self.clipboard_fn) |cb| {
+                    cb(b64.ptr, b64.len);
+                }
             },
             else => {},
         }

@@ -51,6 +51,9 @@ bool inert_terminal_get_cursor_key_mode(InertTerminal* handle);
 const uint8_t* inert_terminal_get_title(InertTerminal* handle);
 uint16_t inert_terminal_get_title_len(InertTerminal* handle);
 
+// Clipboard callback (OSC 52) — data is base64-encoded, len is byte count
+void inert_terminal_set_clipboard_fn(InertTerminal* handle, void (*cb)(const uint8_t* data, size_t len));
+
 #ifdef __cplusplus
 }
 #endif

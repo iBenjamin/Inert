@@ -51,6 +51,18 @@ class TerminalView: NSView {
 
         terminal = inert_terminal_new(cols, rows)
 
+        // Register OSC 52 clipboard callback
+        inert_terminal_set_clipboard_fn(terminal) { dataPtr, len in
+            guard let dataPtr = dataPtr, len > 0 else { return }
+            let b64Data = Data(bytes: dataPtr, count: len)
+            guard let decoded = Data(base64Encoded: b64Data),
+                  let str = String(data: decoded, encoding: .utf8) else { return }
+            DispatchQueue.main.async {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(str, forType: .string)
+            }
+        }
+
         // Init Metal renderer
         let scale = metalLayer.contentsScale
         renderer = MetalRenderer(layer: metalLayer, font: font, cellWidth: cellWidth, cellHeight: cellHeight, scale: scale)
