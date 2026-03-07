@@ -22,5 +22,9 @@
     <string>13.0</string>
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
+    <key>SUFeedURL</key>
+    <string>https://github.com/iBenjamin/Inert/releases/latest/download/appcast.xml</string>
+    <key>SUPublicEDKey</key>
+    <string>pEkAiB6R2CxA44IXH0r8jJH39mkO6YuRVWuWFLjvcZY=</string>
 </dict>
 </plist>
